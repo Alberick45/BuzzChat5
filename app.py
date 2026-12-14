@@ -147,28 +147,23 @@ def draw():
     d = db()
     cyc = cycle()
 
-    def pool(c):  # everyone in the group, whether or not they have a game queued
+    def pool(c):
         done = {r[0] for r in d.execute("select maker from entries where status='presented' and cycle=?", (c,))}
-        return [r[0] for r in d.execute("select name from members") if r[0] not in done]
+        return [r for r in d.execute("select * from entries where status='queued'") if r["maker"] not in done]
 
     p = pool(cyc)
-    if not p:  # everyone has had a turn: start a new cycle
+    if not p:  # everyone with an entry has had a turn: start a new cycle
         cyc += 1
         d.execute("insert or replace into meta values('cycle',?)", (str(cyc),))
         p = pool(cyc)
     if not p:
-        return err("No members yet. People join by opening the app.")
-    maker = random.choice(p)
+        return err("No queued entries yet. Add one first.")
+    maker = random.choice(sorted({r["maker"] for r in p}))
+    e = random.choice([r for r in p if r["maker"] == maker])
     now = datetime.datetime.now().isoformat(timespec="seconds")
-    q = d.execute("select * from entries where status='queued' and maker=?", (maker,)).fetchall()
-    if q:
-        eid = random.choice(q)["id"]
-        d.execute("update entries set status='presented', night=?, cycle=? where id=?", (now, cyc, eid))
-    else:  # drawn with nothing queued: a blank card the maker fills in
-        eid = d.execute("insert into entries(title,maker,kind,descr,status,night,cycle) values(?,?,?,?,?,?,?)",
-                        ("New game (details coming)", maker, "game", "", "presented", now, cyc)).lastrowid
+    d.execute("update entries set status='presented', night=?, cycle=? where id=?", (now, cyc, e["id"]))
     d.commit()
-    return jsonify(id=eid)
+    return jsonify(id=e["id"])
 
 
 @app.post("/api/entry/edit")
@@ -373,7 +368,7 @@ ideas(){
 night(){
   const done=S.entries.filter(e=>e.status=='presented').sort((a,b)=>b.night.localeCompare(a.night));
   return '<div id="tonight"></div><button class="go draw" onclick="draw()">Draw tonight\'s maker</button>'+
-   '<p class="m">Everyone in the group can be drawn, with or without a game ready, and each person goes once per cycle. If you are drawn with nothing queued, edit your card once you have your game. Now in cycle '+S.cycle+'.</p><h2>Past nights</h2>'+
+   '<p class="m">Everyone with an entry gets one turn per cycle before anyone goes twice. Now in cycle '+S.cycle+'.</p><h2>Past nights</h2>'+
    (done.map(card).join('')||'<p class="m">No nights yet. Add entries, then draw.</p>')},
 entries(){
   const q=S.entries.filter(e=>e.status=='queued');
@@ -396,7 +391,7 @@ rules(){
    'Give it a leaderboard or a scoring system, even a simple one.',
    'Any stack is fine. AI is allowed, but you must be able to explain how your game works.',
    'Original work. Credit anything you borrowed.',
-   'You can have more than one entry. Everyone is in the draw, with or without a game ready. If you are drawn with nothing queued, build one for the night and fill in your card.',
+   'You can have more than one entry. Each one waits for its own draw.',
    'Build ideas can be anything: an app, a tool, a robot, art. Pitch them on the Ideas tab. Everyone votes, and the top idea gets built for the Programmers Arcade, our long-term shared project.',
    'Every game is judged the night it is presented. Everyone votes except on their own: score Fun, Clever and Finished from 1 to 5.',
    'Comments are kind and useful. Say what worked and what you would try next.',
