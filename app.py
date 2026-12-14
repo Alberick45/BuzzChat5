@@ -6,6 +6,129 @@ DB = os.environ.get("ARCADE_DB", "arcade.db")
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2_000_000
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TURSO_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()
+TURSO_AUTH = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+USE_TURSO = bool(TURSO_URL and TURSO_AUTH)  # otherwise fall back to the local SQLite file
+
+
+class Row:
+    """Result row that works like sqlite3.Row: row[0], row["name"], dict(row)."""
+
+    def __init__(self, cols, vals):
+        self._c, self._v = cols, vals
+
+    def __getitem__(self, k):
+        return self._v[self._c.index(k) if isinstance(k, str) else k]
+
+    def __iter__(self):
+        return iter(self._v)
+
+    def __len__(self):
+        return len(self._v)
+
+    def keys(self):
+        return list(self._c)
+
+
+class Cursor:
+    def __init__(self, rows, lastrowid):
+        self.rows, self.lastrowid = rows, lastrowid
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return list(self.rows)
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
+class Turso:
+    """Minimal sqlite3-style connection over Turso's HTTP API (every statement commits at once)."""
+    _http = None
+
+    def __init__(self):
+        import requests
+        if Turso._http is None:
+            Turso._http = requests.Session()
+        self.url = TURSO_URL.replace("libsql://", "https://", 1).rstrip("/") + "/v2/pipeline"
+
+    @staticmethod
+    def _arg(v):
+        if v is None:
+            return {"type": "null"}
+        if isinstance(v, bool):
+            v = int(v)
+        if isinstance(v, int):
+            return {"type": "integer", "value": str(v)}
+        if isinstance(v, float):
+            return {"type": "float", "value": v}
+        if isinstance(v, (bytes, bytearray)):
+            return {"type": "blob", "base64": base64.b64encode(bytes(v)).decode()}
+        return {"type": "text", "value": str(v)}
+
+    @staticmethod
+    def _val(c):
+        t = c.get("type")
+        if t == "null":
+            return None
+        if t == "integer":
+            return int(c["value"])
+        if t == "float":
+            return float(c["value"])
+        if t == "blob":
+            b = c["base64"]
+            return base64.b64decode(b + "=" * (-len(b) % 4))
+        return c["value"]
+
+    def batch(self, stmts):
+        """Run several (sql, params) statements in one round trip and return a Cursor for each."""
+        reqs = [{"type": "execute", "stmt": {"sql": s, "args": [self._arg(a) for a in (p or ())]}} for s, p in stmts]
+        reqs.append({"type": "close"})
+        r = self._http.post(self.url, json={"requests": reqs}, headers={"Authorization": "Bearer " + TURSO_AUTH}, timeout=20)
+        if r.status_code != 200:
+            raise sqlite3.OperationalError(f"Turso HTTP {r.status_code}: {r.text[:200]}")
+        out = []
+        for res in r.json()["results"][:len(stmts)]:
+            if res["type"] != "ok":
+                raise sqlite3.OperationalError(res["error"]["message"])
+            x = res["response"]["result"]
+            cols = [c["name"] for c in x["cols"]]
+            rows = [Row(cols, [self._val(c) for c in row]) for row in x["rows"]]
+            lid = x.get("last_insert_rowid")
+            out.append(Cursor(rows, int(lid) if lid else None))
+        return out
+
+    def execute(self, sql, params=()):
+        return self.batch([(sql, params)])[0]
+
+    def executescript(self, script):
+        self.batch([(s, ()) for s in script.split(";") if s.strip()])
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def connect():
+    if USE_TURSO:
+        return Turso()
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def multi(d, sqls):
+    """Fetch the rows of several queries, in a single round trip on Turso."""
+    if isinstance(d, Turso):
+        return [c.fetchall() for c in d.batch([(s, ()) for s in sqls])]
+    return [d.execute(s).fetchall() for s in sqls]
+
+
+_known = set()  # members already saved this process, to skip a database write per request
 
 
 def verify(init):
@@ -29,9 +152,10 @@ def who():
     """Verified Telegram name when a bot token is set; otherwise the dev dropdown name."""
     if TOKEN:
         name = verify(request.headers.get("X-Init-Data", ""))
-        if name:
+        if name and name not in _known:
             db().execute("insert or ignore into members values(?)", (name,))
             db().commit()
+            _known.add(name)
         return name
     return (request.headers.get("X-Me") or "").strip()
 
@@ -48,7 +172,7 @@ def img(j):
 
 
 def init():
-    c = sqlite3.connect(DB)
+    c = connect()
     c.executescript("""
     create table if not exists members(name text primary key);
     create table if not exists entries(id integer primary key autoincrement, title text, maker text,
@@ -73,8 +197,7 @@ init()
 
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB)
-        g.db.row_factory = sqlite3.Row
+        g.db = connect()
     return g.db
 
 
@@ -99,18 +222,22 @@ def state():
     if TOKEN and not who():
         return err("Open this app from Telegram.", 401)
     d = db()
-    ents = [dict(r) for r in d.execute("select id,title,maker,kind,link,descr,status,night,cycle,image is not null as has_img from entries order by id")]
-    votes = [dict(r) for r in d.execute("select * from votes")]
+    ents, votes, mem, ideas, iv, cy = multi(d, [
+        "select id,title,maker,kind,link,descr,status,night,cycle,image is not null as has_img from entries order by id",
+        "select * from votes",
+        "select name from members order by name",
+        "select id,title,maker,descr,status,image is not null as has_img from ideas order by id",
+        "select * from idea_votes",
+        "select v from meta where k='cycle'"])
+    ents, votes, ideas, iv = ([dict(r) for r in x] for x in (ents, votes, ideas, iv))
     for e in ents:
         vs = [v for v in votes if v["entry_id"] == e["id"]]
         e["votes"] = vs
         e["score"] = round(sum(v["fun"] + v["clever"] + v["finished"] for v in vs) / (3 * len(vs)), 2) if vs else None
-    members = [r[0] for r in d.execute("select name from members order by name")]
-    ideas = [dict(r) for r in d.execute("select id,title,maker,descr,status,image is not null as has_img from ideas order by id")]
-    iv = [dict(r) for r in d.execute("select * from idea_votes")]
+    members = [r[0] for r in mem]
     for i in ideas:
         i["votes"] = [v["voter"] for v in iv if v["idea_id"] == i["id"]]
-    return jsonify(members=members, entries=ents, cycle=cycle(), ideas=ideas, me=who(), dev=not TOKEN)
+    return jsonify(members=members, entries=ents, cycle=int(cy[0][0]) if cy else 1, ideas=ideas, me=who(), dev=not TOKEN)
 
 
 @app.post("/api/member")
@@ -214,8 +341,56 @@ def add_idea():
         return err("Open this from Telegram, or pick who you are first.")
     if not title:
         return err("Give your idea a title.")
+    if dup_idea(title):
+        return err("That idea has already been pitched. Vote for it instead.")
     db().execute("insert into ideas(title,maker,descr,image) values(?,?,?,?)", (title, maker, (j.get("descr") or "")[:500], img(j)))
     db().commit()
+    return jsonify(ok=True)
+
+
+def dup_idea(title, skip=None):
+    """True if another idea has the same title, ignoring case, spacing and punctuation."""
+    key = "".join(c for c in title.lower() if c.isalnum())
+    return any("".join(c for c in r["title"].lower() if c.isalnum()) == key
+               for r in db().execute("select id,title from ideas") if r["id"] != skip)
+
+
+def own_open_idea(j):
+    me = who()
+    i = db().execute("select * from ideas where id=?", (j.get("idea_id"),)).fetchone()
+    if not i or not me or i["maker"] != me:
+        return None, err("You can only change your own idea.")
+    if i["status"] != "open":
+        return None, err("This idea was already chosen, so it can't be changed.")
+    return i, None
+
+
+@app.post("/api/idea/edit")
+def edit_idea():
+    j = request.json
+    i, e = own_open_idea(j)
+    if e:
+        return e
+    title = (j.get("title") or "").strip()[:80]
+    if not title:
+        return err("Give your idea a title.")
+    if dup_idea(title, skip=i["id"]):
+        return err("Another idea already has that title.")
+    db().execute("update ideas set title=?, descr=?, image=coalesce(?, image) where id=?",
+                 (title, (j.get("descr") or "")[:500], img(j), i["id"]))
+    db().commit()
+    return jsonify(ok=True)
+
+
+@app.post("/api/idea/delete")
+def delete_idea():
+    i, e = own_open_idea(request.json)
+    if e:
+        return e
+    d = db()
+    d.execute("delete from idea_votes where idea_id=?", (i["id"],))
+    d.execute("delete from ideas where id=?", (i["id"],))
+    d.commit()
     return jsonify(ok=True)
 
 
@@ -339,6 +514,9 @@ async function vote(id){
   load()}
 async function addIdea(){await api('/api/idea',{maker:me,title:$('#it').value,descr:$('#ii').value,image:await pic('pi')});load()}
 async function voteIdea(id){await api('/api/idea/vote',{idea_id:id,voter:me});load()}
+async function editIdea(id){await api('/api/idea/edit',{idea_id:id,title:$('#gt'+id).value,descr:$('#gd'+id).value,image:await pic('gp'+id)});load()}
+async function delIdea(id){if(confirm('Delete this idea and its votes?')){await api('/api/idea/delete',{idea_id:id});load()}}
+function ideaForm(i){return '<details><summary>Edit or delete my idea</summary><p><input id="gt'+i.id+'" value="'+esc(i.title)+'" maxlength="80" style="width:100%"></p><textarea id="gd'+i.id+'" rows="3">'+esc(i.descr)+'</textarea><p><input id="gp'+i.id+'" type="file" accept="image/*"></p><p><button class="go" onclick="editIdea('+i.id+')">Save changes</button> <button onclick="delIdea('+i.id+')">Delete</button></p></details>'}
 async function pickIdea(){if(confirm('Pick the top-ranked idea as the one we build?')){await api('/api/idea/pick',{});load()}}
 async function editEntry(id){await api('/api/entry/edit',{entry_id:id,title:$('#et'+id).value,link:$('#el'+id).value,descr:$('#ed'+id).value,image:await pic('ep'+id)});load()}
 function editForm(e){return '<details><summary>Edit your entry</summary><p><input id="et'+e.id+'" value="'+esc(e.title)+'" maxlength="80" style="width:100%"></p><p><input id="el'+e.id+'" value="'+esc(e.link)+'" placeholder="Link (optional)" style="width:100%"></p><textarea id="ed'+e.id+'" rows="3">'+esc(e.descr)+'</textarea><p><input id="ep'+e.id+'" type="file" accept="image/*"></p><p><button class="go" onclick="editEntry('+e.id+')">Save changes</button></p></details>'}
@@ -362,7 +540,7 @@ ideas(){
    '<p><input id="it" placeholder="Idea title" maxlength="80" style="width:100%"></p><textarea id="ii" rows="3" placeholder="What would we build, and why?"></textarea><p class="m">Picture or sketch (optional)</p><input id="pi" type="file" accept="image/*">'+
    '<p><button class="go" onclick="addIdea()">Post idea</button></p></div><h2>Ranking</h2>'+
    (open.map((i,n)=>'<div class="card"><h3>#'+(n+1)+' '+esc(i.title)+' <span class="sc">'+i.votes.length+' votes</span></h3><p class="m">by '+esc(i.maker)+'</p>'+IMG('ideas',i)+'<p>'+esc(i.descr)+'</p>'+
-    '<button class="go" onclick="voteIdea('+i.id+')">'+(i.votes.includes(me)?'Remove my vote':'Vote for this')+'</button></div>').join('')||'<p class="m">No ideas yet. Be the first to pitch.</p>')+
+    '<button class="go" onclick="voteIdea('+i.id+')">'+(i.votes.includes(me)?'Remove my vote':'Vote for this')+'</button>'+(i.maker==me?ideaForm(i):'')+'</div>').join('')||'<p class="m">No ideas yet. Be the first to pitch.</p>')+
    (open.length?'<p><button class="go" onclick="pickIdea()">Pick the top idea</button></p>':'')+
    '<h2>Chosen to build</h2>'+(won.map(i=>'<div class="card"><h3>'+esc(i.title)+' <span class="sc">'+i.votes.length+' votes</span></h3><p class="m">by '+esc(i.maker)+'</p>'+IMG('ideas',i)+'<p>'+esc(i.descr)+'</p></div>').join('')||'<p class="m">Nothing chosen yet.</p>')},
 night(){
