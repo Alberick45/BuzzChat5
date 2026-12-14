@@ -147,23 +147,44 @@ def draw():
     d = db()
     cyc = cycle()
 
-    def pool(c):
+    def pool(c):  # everyone in the group, whether or not they have a game queued
         done = {r[0] for r in d.execute("select maker from entries where status='presented' and cycle=?", (c,))}
-        return [r for r in d.execute("select * from entries where status='queued'") if r["maker"] not in done]
+        return [r[0] for r in d.execute("select name from members") if r[0] not in done]
 
     p = pool(cyc)
-    if not p:  # everyone with an entry has had a turn: start a new cycle
+    if not p:  # everyone has had a turn: start a new cycle
         cyc += 1
         d.execute("insert or replace into meta values('cycle',?)", (str(cyc),))
         p = pool(cyc)
     if not p:
-        return err("No queued entries yet. Add one first.")
-    maker = random.choice(sorted({r["maker"] for r in p}))
-    e = random.choice([r for r in p if r["maker"] == maker])
+        return err("No members yet. People join by opening the app.")
+    maker = random.choice(p)
     now = datetime.datetime.now().isoformat(timespec="seconds")
-    d.execute("update entries set status='presented', night=?, cycle=? where id=?", (now, cyc, e["id"]))
+    q = d.execute("select * from entries where status='queued' and maker=?", (maker,)).fetchall()
+    if q:
+        eid = random.choice(q)["id"]
+        d.execute("update entries set status='presented', night=?, cycle=? where id=?", (now, cyc, eid))
+    else:  # drawn with nothing queued: a blank card the maker fills in
+        eid = d.execute("insert into entries(title,maker,kind,descr,status,night,cycle) values(?,?,?,?,?,?,?)",
+                        ("New game (details coming)", maker, "game", "", "presented", now, cyc)).lastrowid
     d.commit()
-    return jsonify(id=e["id"])
+    return jsonify(id=eid)
+
+
+@app.post("/api/entry/edit")
+def edit_entry():
+    j = request.json
+    d = db()
+    me = who()
+    e = d.execute("select * from entries where id=?", (j.get("entry_id"),)).fetchone()
+    if not e or not me or e["maker"] != me:
+        return err("You can only edit your own entry.")
+    link = (j.get("link") or "").strip()
+    link = link if link.startswith(("http://", "https://")) else ""
+    d.execute("update entries set title=?, link=?, descr=?, image=coalesce(?, image) where id=?",
+              ((j.get("title") or "").strip()[:80] or e["title"], link, (j.get("descr") or "")[:500], img(j), e["id"]))
+    d.commit()
+    return jsonify(ok=True)
 
 
 @app.post("/api/vote")
@@ -324,6 +345,8 @@ async function vote(id){
 async function addIdea(){await api('/api/idea',{maker:me,title:$('#it').value,descr:$('#ii').value,image:await pic('pi')});load()}
 async function voteIdea(id){await api('/api/idea/vote',{idea_id:id,voter:me});load()}
 async function pickIdea(){if(confirm('Pick the top-ranked idea as the one we build?')){await api('/api/idea/pick',{});load()}}
+async function editEntry(id){await api('/api/entry/edit',{entry_id:id,title:$('#et'+id).value,link:$('#el'+id).value,descr:$('#ed'+id).value,image:await pic('ep'+id)});load()}
+function editForm(e){return '<details><summary>Edit your entry</summary><p><input id="et'+e.id+'" value="'+esc(e.title)+'" maxlength="80" style="width:100%"></p><p><input id="el'+e.id+'" value="'+esc(e.link)+'" placeholder="Link (optional)" style="width:100%"></p><textarea id="ed'+e.id+'" rows="3">'+esc(e.descr)+'</textarea><p><input id="ep'+e.id+'" type="file" accept="image/*"></p><p><button class="go" onclick="editEntry('+e.id+')">Save changes</button></p></details>'}
 function voteForm(e){
   const s=(k,l)=>'<label>'+l+' <select id="'+k+e.id+'">'+[5,4,3,2,1].map(i=>'<option>'+i+'</option>').join('')+'</select></label>';
   return '<details><summary>Vote or update your vote</summary><p>'+s('f','Fun')+s('c','Clever')+s('n','Finished')+
@@ -335,7 +358,7 @@ function card(e){
    IMG('entries',e)+
    (e.link?'<p><a href="'+esc(e.link)+'" target="_blank" rel="noopener">Open it</a></p>':'')+
    (e.descr?'<p>'+esc(e.descr)+'</p>':'')+
-   e.votes.filter(v=>v.comment).map(v=>'<blockquote>'+esc(v.comment)+' <i>'+esc(v.voter)+'</i></blockquote>').join('')+voteForm(e)+'</div>'}
+   e.votes.filter(v=>v.comment).map(v=>'<blockquote>'+esc(v.comment)+' <i>'+esc(v.voter)+'</i></blockquote>').join('')+voteForm(e)+(e.maker==me?editForm(e):'')+'</div>'}
 const V={
 ideas(){
   const open=S.ideas.filter(i=>i.status=='open').sort((a,b)=>b.votes.length-a.votes.length||a.id-b.id),
@@ -350,7 +373,7 @@ ideas(){
 night(){
   const done=S.entries.filter(e=>e.status=='presented').sort((a,b)=>b.night.localeCompare(a.night));
   return '<div id="tonight"></div><button class="go draw" onclick="draw()">Draw tonight\'s maker</button>'+
-   '<p class="m">Everyone with an entry gets one turn per cycle before anyone goes twice. Now in cycle '+S.cycle+'.</p><h2>Past nights</h2>'+
+   '<p class="m">Everyone in the group can be drawn, with or without a game ready, and each person goes once per cycle. If you are drawn with nothing queued, edit your card once you have your game. Now in cycle '+S.cycle+'.</p><h2>Past nights</h2>'+
    (done.map(card).join('')||'<p class="m">No nights yet. Add entries, then draw.</p>')},
 entries(){
   const q=S.entries.filter(e=>e.status=='queued');
@@ -373,7 +396,7 @@ rules(){
    'Give it a leaderboard or a scoring system, even a simple one.',
    'Any stack is fine. AI is allowed, but you must be able to explain how your game works.',
    'Original work. Credit anything you borrowed.',
-   'You can have more than one entry. Each one waits for its own draw.',
+   'You can have more than one entry. Everyone is in the draw, with or without a game ready. If you are drawn with nothing queued, build one for the night and fill in your card.',
    'Build ideas can be anything: an app, a tool, a robot, art. Pitch them on the Ideas tab. Everyone votes, and the top idea gets built for the Programmers Arcade, our long-term shared project.',
    'Every game is judged the night it is presented. Everyone votes except on their own: score Fun, Clever and Finished from 1 to 5.',
    'Comments are kind and useful. Say what worked and what you would try next.',
